@@ -995,6 +995,7 @@ void recomp::start(const recomp::Configuration& cfg) {
     ultramodern::join_event_threads();
     ultramodern::join_thread_cleaner_thread();
     ultramodern::join_saving_thread();
+    ultramodern::join_timer_thread();
     
     // Free rdram.
     bool free_failed;

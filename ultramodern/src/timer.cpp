@@ -37,7 +37,11 @@ struct RemoveTimerAction {
     PTR(OSTimer) timer;
 };
 
-using Action = std::variant<AddTimerAction, RemoveTimerAction>;
+// Sent on shutdown to make the timer thread exit so it can be joined before RDRAM is freed.
+struct StopTimerThreadAction {
+};
+
+using Action = std::variant<AddTimerAction, RemoveTimerAction, StopTimerThreadAction>;
 
 struct {
     std::thread thread;
@@ -87,6 +91,9 @@ void timer_thread(RDRAM_ARG1) {
     // Ordered set of timers that are currently active
     std::set<PTR(OSTimer), decltype(timer_sort)> active_timers{timer_sort};
     
+    // Set to false when a stop action is received.
+    bool running = true;
+
     // Lambda to process a timer action to handle adding and removing timers
     auto process_timer_action = [&](const Action& action) {
         // Determine the action type and act on it
@@ -94,20 +101,26 @@ void timer_thread(RDRAM_ARG1) {
             active_timers.insert(add_action->timer);
         } else if (const auto* remove_action = std::get_if<RemoveTimerAction>(&action)) {
             active_timers.erase(remove_action->timer);
+        } else if (std::holds_alternative<StopTimerThreadAction>(action)) {
+            running = false;
         }
     };
 
-    while (true) {
+    while (running) {
         // Empty the action queue
         Action cur_action;
-        while (timer_context.action_queue.try_dequeue(cur_action)) {
+        while (running && timer_context.action_queue.try_dequeue(cur_action)) {
             process_timer_action(cur_action);
         }
 
         // If there's no timer to act on, wait for one to come in from the action queue
-        while (active_timers.empty()) {
+        while (running && active_timers.empty()) {
             timer_context.action_queue.wait_dequeue(cur_action);
             process_timer_action(cur_action);
+        }
+
+        if (!running) {
+            break;
         }
 
         // Get the timer that's closest to running out
@@ -142,7 +155,14 @@ void timer_thread(RDRAM_ARG1) {
 
 void ultramodern::init_timers(RDRAM_ARG1) {
     timer_context.thread = std::thread{ timer_thread, PASS_RDRAM1 };
-    timer_context.thread.detach();
+}
+
+void ultramodern::join_timer_thread() {
+    // The timer thread reads timers from RDRAM, so it must be stopped before RDRAM is freed.
+    if (timer_context.thread.joinable()) {
+        timer_context.action_queue.enqueue(StopTimerThreadAction{});
+        timer_context.thread.join();
+    }
 }
 
 uint32_t ultramodern::get_speed_multiplier() {

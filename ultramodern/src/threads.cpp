@@ -315,8 +315,11 @@ extern "C" void osSetThreadPri(RDRAM_ARG PTR(OSThread) t_, OSPri pri) {
         t->priority = pri;
 
         if (t_ != ultramodern::this_thread() && t->state != OSThreadState::STOPPED) {
-            ultramodern::thread_queue_remove(PASS_RDRAM t->queue, t_);
-            ultramodern::thread_queue_insert(PASS_RDRAM t->queue, t_);
+            // Reinsert the thread so its queue stays sorted by priority. Only do so if the thread was actually
+            // in its queue, otherwise it would be inserted twice (making the queue cyclic) or into a null queue.
+            if (ultramodern::thread_queue_remove(PASS_RDRAM t->queue, t_)) {
+                ultramodern::thread_queue_insert(PASS_RDRAM t->queue, t_);
+            }
         }
 
         ultramodern::check_running_queue(PASS_RDRAM1);
