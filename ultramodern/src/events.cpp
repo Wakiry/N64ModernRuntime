@@ -178,6 +178,19 @@ extern "C" void osViSetEvent(RDRAM_ARG PTR(OSMesgQueue) mq_, OSMesg msg, u32 ret
 
 uint64_t total_vis = 0;
 
+// VI interrupts per second of the emulated console (60 for NTSC/MPAL, 50 for PAL).
+static std::atomic_uint32_t native_vi_rate = 60;
+
+void ultramodern::set_native_vi_rate(uint32_t vis_per_second) {
+    if (vis_per_second != 0) {
+        native_vi_rate = vis_per_second;
+    }
+}
+
+uint32_t ultramodern::get_native_vi_rate() {
+    return native_vi_rate.load();
+}
+
 
 extern std::atomic_bool exited;
 extern moodycamel::LightweightSemaphore graphics_shutdown_ready;
@@ -192,10 +205,12 @@ void vi_thread_func() {
     using namespace std::chrono_literals;
 
     int remaining_retraces = 1;
+    // Read once: the VI schedule is computed from the start time, so the rate cannot change mid-run.
+    const uint64_t vi_rate = uint64_t{ ultramodern::get_native_vi_rate() } * ultramodern::get_speed_multiplier();
 
     while (!exited) {
-        // Determine the next VI time (more accurate than adding 16ms each VI interrupt)
-        auto next = ultramodern::get_start() + (total_vis * 1000000us) / (60 * ultramodern::get_speed_multiplier());
+        // Determine the next VI time (more accurate than adding the VI period each VI interrupt)
+        auto next = ultramodern::get_start() + (total_vis * 1000000us) / vi_rate;
         //if (next > std::chrono::high_resolution_clock::now()) {
         //    printf("Sleeping for %" PRIu64 " us to get from %" PRIu64 " us to %" PRIu64 " us \n",
         //        (next - std::chrono::high_resolution_clock::now()) / 1us,
@@ -212,7 +227,7 @@ void vi_thread_func() {
         ultramodern::sleep_until(next);
         auto time_now = ultramodern::time_since_start();
         // Calculate how many VIs have passed
-        uint64_t new_total_vis = (time_now * (60 * ultramodern::get_speed_multiplier()) / 1000ms) + 1;
+        uint64_t new_total_vis = (time_now * vi_rate / 1000ms) + 1;
         if (new_total_vis > total_vis + 1) {
             //printf("Skipped % " PRId64 " frames in VI interupt thread!\n", new_total_vis - total_vis - 1);
         }

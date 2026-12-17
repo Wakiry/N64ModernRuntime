@@ -111,6 +111,12 @@ void sleep_milliseconds(uint32_t millis);
 void sleep_until(const std::chrono::high_resolution_clock::time_point& time_point);
 
 // Graphics
+// Native VI interrupt rate of the emulated console, in VIs per second (before the speed multiplier).
+// Defaults to 60 (NTSC/MPAL). PAL games expect 50: games that derive their timestep from the number
+// of VIs per frame otherwise run 20% too fast. Must be called before the VI thread starts
+// (i.e. before recomp::start / ultramodern::preinit); later changes are ignored by the VI thread.
+void set_native_vi_rate(uint32_t vis_per_second);
+uint32_t get_native_vi_rate();
 uint32_t get_target_framerate(uint32_t original);
 uint32_t get_display_refresh_rate();
 float get_resolution_scale();
