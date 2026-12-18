@@ -49,10 +49,18 @@ struct ViState {
     uint32_t state;
     uint32_t control;
     int retrace_count = 1;
+    // osViSetXScale/osViSetYScale (libultra __OSViScale): x_scale is computed at call time, y is computed per field in update_vi.
+    float x_factor = 1.0f;
+    float y_factor = 1.0f;
+    uint32_t x_scale = 0;
 };
 
+#define VI_STATE_MODE_UPDATED 0x01
+#define VI_STATE_XSCALE_UPDATED 0x02
+#define VI_STATE_YSCALE_UPDATED 0x04
 #define VI_STATE_BLACK 0x20
 #define VI_STATE_REPEATLINE 0x40
+#define VI_SCALE_MASK 0xFFF
 
 static struct {
     struct {
@@ -88,7 +96,19 @@ static struct {
                 hStart = 0;
             }
 
+            // Matches libultra __osViSwapContext: the scale factor applies to the 12-bit fractional sample rate,
+            // the upper bits (subpixel offset) come from the current mode.
+            uint32_t xScale = common_regs->xScale;
+            if (next_state->state & VI_STATE_XSCALE_UPDATED) {
+                xScale = next_state->x_scale | (common_regs->xScale & ~VI_SCALE_MASK);
+            }
+
             uint32_t yScale = field_regs->yScale;
+            if (next_state->state & VI_STATE_YSCALE_UPDATED) {
+                yScale = (uint32_t)(next_state->y_factor * (float)(field_regs->yScale & VI_SCALE_MASK));
+                yScale |= field_regs->yScale & ~VI_SCALE_MASK;
+            }
+
             if (next_state->state & VI_STATE_REPEATLINE) {
                 yScale = 0;
                 origin = framebuffer;
@@ -107,8 +127,8 @@ static struct {
             regs.VI_V_START_REG = field_regs->vStart; // TODO implement osViExtendVStart
             regs.VI_V_BURST_REG = field_regs->vBurst;
             regs.VI_INTR_REG = field_regs->vIntr;
-            regs.VI_X_SCALE_REG = common_regs->xScale; // TODO implement osViSetXScale
-            regs.VI_Y_SCALE_REG = yScale; // TODO implement osViSetYScale
+            regs.VI_X_SCALE_REG = xScale;
+            regs.VI_Y_SCALE_REG = yScale;
             regs.VI_STATUS_REG = next_state->control;
             
             // Swap VI states.
@@ -247,7 +267,11 @@ void vi_thread_func() {
         events_context.action_queue.enqueue(ScreenUpdateAction{ events_context.vi.regs });
 
         // Update VI registers and swap VI modes.
-        events_context.vi.update_vi();
+        {
+            // The osVi* setters modify the next VI state under this mutex.
+            std::lock_guard lock{ events_context.message_mutex };
+            events_context.vi.update_vi();
+        }
 
         // If the game has started, handle sending VI and AI events.
         if (ultramodern::is_game_started()) {
@@ -484,6 +508,8 @@ extern "C" void osViSetMode(RDRAM_ARG PTR(OSViMode) mode_) {
     OSViMode* mode = TO_PTR(OSViMode, mode_);
     ViState* next_state = events_context.vi.get_next_state();
     next_state->mode = mode;
+    // Like libultra, setting a mode resets the state flags (black, repeat line, x/y scale).
+    next_state->state = VI_STATE_MODE_UPDATED;
     next_state->control = next_state->mode->comRegs.ctrl;
 }
 
@@ -558,15 +584,19 @@ extern "C" void osViRepeatLine(uint8_t active) {
 }
 
 extern "C" void osViSetXScale(float scale) {
-    if (scale != 1.0f) {
-        assert(false);
-    }
+    std::lock_guard lock{ events_context.message_mutex };
+    ViState* next_state = events_context.vi.get_next_state();
+    next_state->x_factor = scale;
+    next_state->state |= VI_STATE_XSCALE_UPDATED;
+    uint32_t nominal = next_state->mode != nullptr ? (next_state->mode->comRegs.xScale & VI_SCALE_MASK) : 0;
+    next_state->x_scale = (uint32_t)(next_state->x_factor * (float)nominal) & VI_SCALE_MASK;
 }
 
 extern "C" void osViSetYScale(float scale) {
-    if (scale != 1.0f) {
-        assert(false);
-    }
+    std::lock_guard lock{ events_context.message_mutex };
+    ViState* next_state = events_context.vi.get_next_state();
+    next_state->y_factor = scale;
+    next_state->state |= VI_STATE_YSCALE_UPDATED;
 }
 
 extern "C" PTR(void) osViGetNextFramebuffer() {
