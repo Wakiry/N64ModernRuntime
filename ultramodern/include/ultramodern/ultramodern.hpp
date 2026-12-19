@@ -127,6 +127,17 @@ void init_audio();
 void set_audio_frequency(uint32_t freq);
 void queue_audio_buffer(RDRAM_ARG PTR(s16) audio_data, uint32_t byte_count);
 uint32_t get_remaining_audio_bytes();
+// AI DMA FIFO model (2 entries on console). Buffers passed to queue_audio_buffer enter the FIFO and leave it
+// once the host has consumed them (get_frames_remaining callback). An AI event (OS_EVENT_AI) is raised each
+// time a buffer starts playing, like the hardware interrupt: when a buffer is queued into an empty FIFO, or
+// when the playing buffer ends and the next one starts.
+// Returns the AI_STATUS_REG value: bit 31 = FIFO full (2 buffers), bit 30 = busy (at least 1 buffer).
+uint32_t get_ai_status();
+// Pops finished buffers and raises the matching AI events. Called by the AI thread every millisecond
+// and by get_ai_status.
+void update_ai_fifo();
+// Raises an OS_EVENT_AI message (events.cpp).
+void send_ai_message();
 
 struct audio_callbacks_t {
     using queue_samples_t = void(int16_t*, size_t);

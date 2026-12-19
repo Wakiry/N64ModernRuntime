@@ -25,5 +25,6 @@ extern "C" void osAiGetLength_recomp(uint8_t* rdram, recomp_context* ctx) {
 }
 
 extern "C" void osAiGetStatus_recomp(uint8_t* rdram, recomp_context* ctx) {
-    ctx->r2 = 0x00000000; // Pretend the audio DMAs finish instantly
+    // AI_STATUS_REG from the AI FIFO model: bit 31 = FIFO full (2 buffers queued), bit 30 = DMA busy.
+    ctx->r2 = (int32_t)ultramodern::get_ai_status();
 }

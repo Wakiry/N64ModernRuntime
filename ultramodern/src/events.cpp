@@ -147,6 +147,7 @@ static struct {
         OSMesg msg = (OSMesg)0;
     } dp;
     struct {
+        std::thread thread;
         PTR(OSMesgQueue) mq = NULLPTR;
         OSMesg msg = (OSMesg)0;
     } ai;
@@ -287,14 +288,32 @@ void vi_thread_func() {
                 }
                 remaining_retraces = cur_state->retrace_count;
             }
-            if (events_context.ai.mq != NULLPTR) {
-                // Send a message to the VI queue, and do not set it to be requeued if the queue was full for the same reason as the VI message above.
-                ultramodern::enqueue_external_message_src(events_context.ai.mq, events_context.ai.msg, false, ultramodern::EventMessageSource::Ai);
-            }
+            // AI events are no longer sent on every VI: they are raised when an audio buffer starts playing
+            // (see the AI FIFO model in audio.cpp and ai_thread_func), like the console AI interrupt.
         }
 
         if (events_callbacks.vi_callback != nullptr) {
             events_callbacks.vi_callback();
+        }
+    }
+}
+
+void ultramodern::send_ai_message() {
+    std::lock_guard lock{ events_context.message_mutex };
+    if (events_context.ai.mq != NULLPTR) {
+        // Do not requeue if the queue is full (same reasoning as the VI message): the game drains its AI queue.
+        ultramodern::enqueue_external_message_src(events_context.ai.mq, events_context.ai.msg, false, ultramodern::EventMessageSource::Ai);
+    }
+}
+
+// Retires the audio buffers consumed by the host and raises the AI interrupts of the buffers that start
+// playing. Polled every millisecond so that the AI event follows the actual end of a buffer closely.
+void ai_thread_func() {
+    ultramodern::set_native_thread_name("AI Thread");
+    while (!exited) {
+        ultramodern::sleep_milliseconds(1);
+        if (ultramodern::is_game_started()) {
+            ultramodern::update_ai_fifo();
         }
     }
 }
@@ -665,11 +684,13 @@ void ultramodern::init_events(RDRAM_ARG ultramodern::renderer::WindowHandle wind
     }
 
     events_context.vi.thread = std::thread{ vi_thread_func };
+    events_context.ai.thread = std::thread{ ai_thread_func };
 }
 
 void ultramodern::join_event_threads() {
     events_context.sp.gfx_thread.join();
     events_context.vi.thread.join();
+    events_context.ai.thread.join();
 
     // Send a null RSP task to indicate that the RSP task thread should exit.
     events_context.sp_task_queue.enqueue(nullptr);
