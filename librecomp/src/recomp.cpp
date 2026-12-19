@@ -992,11 +992,19 @@ void recomp::start(const recomp::Configuration& cfg) {
     graphics_shutdown_ready.signal();
 
     game_thread.join();
+    // Wake up and join the threads created by the game before anything they may use goes away.
+    bool game_threads_joined = ultramodern::join_game_threads(std::chrono::seconds{ 5 });
     ultramodern::join_event_threads();
     ultramodern::join_thread_cleaner_thread();
     ultramodern::join_saving_thread();
     ultramodern::join_timer_thread();
-    
+
+    if (!game_threads_joined) {
+        // Some game threads could still access the RDRAM: leave it allocated, it is released with the process.
+        fprintf(stderr, "[Recomp] Game threads did not terminate, RDRAM is not freed\n");
+        return;
+    }
+
     // Free rdram.
     bool free_failed;
 #ifdef _WIN32

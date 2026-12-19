@@ -1,7 +1,10 @@
 #include <cstdio>
 #include <thread>
 #include <cassert>
+#include <chrono>
+#include <mutex>
 #include <string>
+#include <unordered_map>
 
 #include "ultramodern/ultra64.h"
 #include "ultramodern/ultramodern.hpp"
@@ -15,6 +18,14 @@
 #endif
 
 static ultramodern::threads::callbacks_t threads_callbacks;
+
+extern std::atomic_bool exited;
+
+// Contexts of the game threads (osCreateThread) whose host thread has not finished yet, with their OSThread id.
+// A context is registered when it is created and unregistered by cleanup_thread, the last thing its host thread
+// does. Used at shutdown to wake up and join every game thread before the RDRAM is freed.
+static std::mutex live_threads_mutex;
+static std::unordered_map<UltraThreadContext*, OSId> live_threads;
 
 void ultramodern::threads::set_callbacks(const callbacks_t& callbacks) {
     threads_callbacks = callbacks;
@@ -150,8 +161,18 @@ void ultramodern::set_native_thread_name(const std::string& name) {
 void ultramodern::set_native_thread_priority(ThreadPriority pri) {}
 #endif
 
+void ultramodern::throw_if_quitting() {
+    // Once the runtime is quitting, a game thread must not run game code nor resume another thread anymore:
+    // unwind it to its entry function (_thread_func or the entrypoint), which then lets it exit.
+    if (exited.load() && ::is_game_thread) {
+        throw ultramodern::thread_terminated{};
+    }
+}
+
 void wait_for_resumed(RDRAM_ARG UltraThreadContext* thread_context) {
     thread_context->running.wait();
+    // Woken up by join_game_threads at shutdown: terminate instead of resuming.
+    ultramodern::throw_if_quitting();
     // If this thread's context was replaced by another thread or deleted, destroy it again from its own context.
     // This will trigger thread cleanup instead.
     if (TO_PTR(OSThread, ultramodern::this_thread())->context != thread_context) {
@@ -165,6 +186,8 @@ void resume_thread(OSThread* t) {
 }
 
 void run_next_thread(RDRAM_ARG1) {
+    // At shutdown the other threads may already be gone (and their contexts deleted): do not resume them.
+    ultramodern::throw_if_quitting();
     if (ultramodern::thread_queue_empty(PASS_RDRAM ultramodern::running_queue)) {
         throw std::runtime_error("No threads left to run!\n");
     }
@@ -181,6 +204,7 @@ void ultramodern::run_next_thread_and_wait(RDRAM_ARG1) {
 }
 
 void ultramodern::resume_thread_and_wait(RDRAM_ARG OSThread *t) {
+    ultramodern::throw_if_quitting();
     UltraThreadContext* cur_context = TO_PTR(OSThread, thread_self)->context;
     resume_thread(t);
     wait_for_resumed(PASS_RDRAM cur_context);
@@ -222,9 +246,14 @@ static void _thread_func(RDRAM_ARG PTR(OSThread) self_, PTR(thread_func_t) entry
 
     // Check if the thread hasn't been destroyed or replaced. If so, then the thread terminated or destroyed itself,
     // so mark this thread as destroyed and run the next queued thread.
-    if (self->context == thread_context) {
+    // At shutdown, skip this: the scheduler state is no longer maintained and other threads are exiting too.
+    if (!exited.load() && self->context == thread_context) {
         self->context = nullptr;
-        run_next_thread(PASS_RDRAM1);
+        try {
+            run_next_thread(PASS_RDRAM1);
+        } catch (ultramodern::thread_terminated& terminated) {
+            // The runtime started quitting in the meantime.
+        }
     }
 
     // Dispose of this thread now that it's completed or terminated.
@@ -263,6 +292,10 @@ extern "C" void osCreateThread(RDRAM_ARG PTR(OSThread) t_, OSId id, PTR(thread_f
     // Pass the context as an argument to the thread function to ensure that it can't get cleared before the thread captures its value.
     UltraThreadContext* context = new UltraThreadContext{};
     t->context = context;
+    {
+        std::lock_guard lock{ live_threads_mutex };
+        live_threads.emplace(context, id);
+    }
     context->host_thread = std::thread{_thread_func, PASS_RDRAM t_, entrypoint, arg, t->context};
 
     // Wait until the thread is initialized to indicate that it's ready to be started.
@@ -346,7 +379,6 @@ PTR(OSThread) ultramodern::this_thread() {
 
 static std::thread thread_cleaner_thread;
 static moodycamel::BlockingConcurrentQueue<UltraThreadContext*> deleted_threads{};
-extern std::atomic_bool exited;
 
 void thread_cleaner_func() {
     using namespace std::chrono_literals;
@@ -366,9 +398,69 @@ void ultramodern::init_thread_cleanup() {
 }
 
 void ultramodern::cleanup_thread(UltraThreadContext *cur_context) {
+    {
+        std::lock_guard lock{ live_threads_mutex };
+        live_threads.erase(cur_context);
+    }
     deleted_threads.enqueue(cur_context);
 }
 
 void ultramodern::join_thread_cleaner_thread() {
-    thread_cleaner_thread.join();
+    if (thread_cleaner_thread.joinable()) {
+        thread_cleaner_thread.join();
+    }
+}
+
+bool ultramodern::join_game_threads(std::chrono::milliseconds timeout) {
+    using namespace std::chrono_literals;
+    // Must be called after quit(): every game thread then terminates as soon as it is resumed or reaches a
+    // scheduling point (throw_if_quitting), and the external message waits poll the exit flag.
+    const auto start = std::chrono::steady_clock::now();
+    const auto deadline = start + timeout;
+    bool timed_out = false;
+    size_t initial_count;
+    {
+        std::lock_guard lock{ live_threads_mutex };
+        initial_count = live_threads.size();
+    }
+    while (true) {
+        {
+            std::lock_guard lock{ live_threads_mutex };
+            if (live_threads.empty()) {
+                break;
+            }
+            if (std::chrono::steady_clock::now() >= deadline) {
+                timed_out = true;
+                fprintf(stderr, "[Thread] %zu game thread(s) still running %lld ms after quitting:",
+                    live_threads.size(), (long long)(timeout / 1ms));
+                for (const auto& [context, id] : live_threads) {
+                    fprintf(stderr, " %d", (int)id);
+                }
+                fprintf(stderr, "\n");
+                break;
+            }
+            // Wake up every thread waiting to be resumed (blocked on a message queue, stopped, queued or not
+            // started yet). Signalling again on each pass is harmless: a thread that is still running game code
+            // simply terminates at its next wait. Contexts are only deleted after being unregistered, so they are valid here.
+            for (const auto& [context, id] : live_threads) {
+                context->running.signal();
+            }
+        }
+        std::this_thread::sleep_for(2ms);
+    }
+
+    // The cleaner thread stops on exit: join it, then join and delete the contexts it did not process.
+    join_thread_cleaner_thread();
+    UltraThreadContext* to_delete;
+    while (deleted_threads.try_dequeue(to_delete)) {
+        if (to_delete->host_thread.joinable()) {
+            to_delete->host_thread.join();
+        }
+        delete to_delete;
+    }
+
+    printf("[Thread] %zu game thread(s) %s in %lld ms\n", initial_count, timed_out ? "NOT all joined" : "joined",
+        (long long)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count());
+    fflush(stdout);
+    return !timed_out;
 }

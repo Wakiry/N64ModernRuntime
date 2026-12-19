@@ -84,6 +84,8 @@ void resume_thread_and_wait(RDRAM_ARG OSThread* t);
 void schedule_running_thread(RDRAM_ARG PTR(OSThread) t);
 void cleanup_thread(UltraThreadContext* thread_context);
 struct thread_terminated : std::exception {};
+// Throws thread_terminated if the runtime is quitting and the calling thread is a game thread.
+void throw_if_quitting();
 
 enum class ThreadPriority {
     Low,
@@ -164,6 +166,10 @@ bool is_game_started();
 void quit();
 void join_event_threads();
 void join_thread_cleaner_thread();
+// Wakes up every game thread created by osCreateThread and waits for all of them to finish (call after quit()).
+// Also joins the thread cleaner thread. Returns false if some threads were still running after the timeout
+// (they are then left running and logged): the RDRAM must not be freed in that case.
+bool join_game_threads(std::chrono::milliseconds timeout);
 void join_saving_thread();
 void join_timer_thread();
 
