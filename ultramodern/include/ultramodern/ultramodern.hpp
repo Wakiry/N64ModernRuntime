@@ -119,6 +119,10 @@ void sleep_until(const std::chrono::high_resolution_clock::time_point& time_poin
 // (i.e. before recomp::start / ultramodern::preinit); later changes are ignored by the VI thread.
 void set_native_vi_rate(uint32_t vis_per_second);
 uint32_t get_native_vi_rate();
+// Pause of the game: while paused, the VI thread keeps updating the screen but sends no VI message to the game,
+// so a game that waits for VIs stops where it is (host pause menu). The host is expected to pause audio output too.
+void set_vi_paused(bool paused);
+bool is_vi_paused();
 uint32_t get_target_framerate(uint32_t original);
 uint32_t get_display_refresh_rate();
 float get_resolution_scale();

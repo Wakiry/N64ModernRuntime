@@ -208,6 +208,16 @@ void ultramodern::set_native_vi_rate(uint32_t vis_per_second) {
     }
 }
 
+static std::atomic_bool vi_paused = false;
+
+void ultramodern::set_vi_paused(bool paused) {
+    vi_paused = paused;
+}
+
+bool ultramodern::is_vi_paused() {
+    return vi_paused.load();
+}
+
 uint32_t ultramodern::get_native_vi_rate() {
     return native_vi_rate.load();
 }
@@ -274,8 +284,8 @@ void vi_thread_func() {
             events_context.vi.update_vi();
         }
 
-        // If the game has started, handle sending VI and AI events.
-        if (ultramodern::is_game_started()) {
+        // If the game has started, handle sending VI and AI events (none while the host has paused the game).
+        if (ultramodern::is_game_started() && !vi_paused) {
             remaining_retraces--;
             
             std::lock_guard lock{ events_context.message_mutex };
