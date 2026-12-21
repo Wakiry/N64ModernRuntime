@@ -967,7 +967,12 @@ void recomp::start(const recomp::Configuration& cfg) {
     recomp::mods::register_config_exports();
     recomp::mods::register_hook_exports();
 
-    std::thread game_thread{[](ultramodern::renderer::WindowHandle window_handle, uint8_t* rdram) {
+    std::atomic_bool game_thread_done{ false };
+    std::thread game_thread{[&game_thread_done](ultramodern::renderer::WindowHandle window_handle, uint8_t* rdram) {
+        struct done_guard {
+            std::atomic_bool& flag;
+            ~done_guard() { flag.store(true); }
+        } guard{ game_thread_done };
         debug_printf("[Recomp] Starting\n");
 
         ultramodern::set_native_thread_name("Game Start Thread");
@@ -991,9 +996,26 @@ void recomp::start(const recomp::Configuration& cfg) {
 
     graphics_shutdown_ready.signal();
 
-    game_thread.join();
+    // The start thread is a game thread too: if it never calls libultra again it cannot be unwound, so do not
+    // wait for it forever (same 5 s limit as the other game threads).
+    bool start_thread_stuck = false;
+    {
+        const auto start_deadline = std::chrono::steady_clock::now() + std::chrono::seconds{ 5 };
+        while (!game_thread_done.load() && std::chrono::steady_clock::now() < start_deadline) {
+            ultramodern::sleep_milliseconds(2);
+        }
+        if (game_thread_done.load()) {
+            game_thread.join();
+        }
+        else {
+            fprintf(stderr, "[Recomp] Game start thread still running 5 s after quitting\n");
+            start_thread_stuck = !ultramodern::suspend_host_thread(game_thread);
+            // A joinable std::thread must not be destroyed: leave the (suspended) thread behind.
+            game_thread.detach();
+        }
+    }
     // Wake up and join the threads created by the game before anything they may use goes away.
-    bool game_threads_joined = ultramodern::join_game_threads(std::chrono::seconds{ 5 });
+    bool game_threads_joined = ultramodern::join_game_threads(std::chrono::seconds{ 5 }) && !start_thread_stuck;
     ultramodern::join_event_threads();
     ultramodern::join_thread_cleaner_thread();
     ultramodern::join_saving_thread();

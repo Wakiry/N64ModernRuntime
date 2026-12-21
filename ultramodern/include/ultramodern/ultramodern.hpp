@@ -173,7 +173,11 @@ void join_thread_cleaner_thread();
 // Wakes up every game thread created by osCreateThread and waits for all of them to finish (call after quit()).
 // Also joins the thread cleaner thread. Returns false if some threads were still running after the timeout
 // (they are then left running and logged): the RDRAM must not be freed in that case.
+// On Windows, threads still running after the timeout (game code that never calls libultra) are suspended for
+// good; if all of them could be, the function returns true because the RDRAM is no longer reachable.
 bool join_game_threads(std::chrono::milliseconds timeout);
+// Freezes a host thread for good (Windows only; returns false elsewhere or on failure).
+bool suspend_host_thread(std::thread& thread);
 void join_saving_thread();
 void join_timer_thread();
 

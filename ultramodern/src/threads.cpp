@@ -226,13 +226,17 @@ static void _thread_func(RDRAM_ARG PTR(OSThread) self_, PTR(thread_func_t) entry
     debug_printf("[Thread] Thread waiting to be started: %d\n", self->id);
 
     // Wait until the thread is marked as running.
+    bool quit_before_start = false;
     try {
         wait_for_resumed(PASS_RDRAM thread_context);
     } catch (ultramodern::thread_terminated& terminated) {
+        // Woken up by the shutdown: the game is going away, do not run its function (the game entry is already
+        // released then, which used to throw out of the thread and call std::terminate).
+        quit_before_start = true;
     }
 
     // Make sure the thread wasn't replaced or destroyed before it was started.
-    if (self->context == thread_context) {
+    if (!quit_before_start && self->context == thread_context) {
         debug_printf("[Thread] Thread started: %d\n", self->id);
         try {
             // Run the thread's function with the provided argument.
@@ -418,6 +422,7 @@ bool ultramodern::join_game_threads(std::chrono::milliseconds timeout) {
     const auto start = std::chrono::steady_clock::now();
     const auto deadline = start + timeout;
     bool timed_out = false;
+    bool all_suspended = false;
     size_t initial_count;
     {
         std::lock_guard lock{ live_threads_mutex };
@@ -437,6 +442,16 @@ bool ultramodern::join_game_threads(std::chrono::milliseconds timeout) {
                     fprintf(stderr, " %d", (int)id);
                 }
                 fprintf(stderr, "\n");
+                // These threads run game code without ever calling libultra, so they cannot be unwound. Freeze
+                // them for good: a suspended thread never touches the RDRAM again, which makes freeing it safe.
+                size_t suspended = 0;
+                for (const auto& [context, id] : live_threads) {
+                    if (ultramodern::suspend_host_thread(context->host_thread)) {
+                        suspended++;
+                    }
+                }
+                fprintf(stderr, "[Thread] %zu of %zu stuck thread(s) suspended\n", suspended, live_threads.size());
+                all_suspended = (suspended == live_threads.size());
                 break;
             }
             // Wake up every thread waiting to be resumed (blocked on a message queue, stopped, queued or not
@@ -459,8 +474,29 @@ bool ultramodern::join_game_threads(std::chrono::milliseconds timeout) {
         delete to_delete;
     }
 
-    printf("[Thread] %zu game thread(s) %s in %lld ms\n", initial_count, timed_out ? "NOT all joined" : "joined",
+    printf("[Thread] %zu game thread(s) %s in %lld ms\n", initial_count,
+        !timed_out ? "joined" : (all_suspended ? "NOT all joined (stuck ones suspended)" : "NOT all joined"),
         (long long)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count());
     fflush(stdout);
-    return !timed_out;
+    return !timed_out || all_suspended;
+}
+
+bool ultramodern::suspend_host_thread(std::thread& thread) {
+#ifdef _WIN32
+    if (!thread.joinable()) {
+        return true;
+    }
+    HANDLE handle = (HANDLE)thread.native_handle();
+    if (SuspendThread(handle) == (DWORD)-1) {
+        return false;
+    }
+    // SuspendThread is asynchronous: GetThreadContext only returns once the thread has really stopped.
+    CONTEXT ctx{};
+    ctx.ContextFlags = CONTEXT_CONTROL;
+    GetThreadContext(handle, &ctx);
+    return true;
+#else
+    (void)thread;
+    return false;
+#endif
 }
